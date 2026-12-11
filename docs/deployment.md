@@ -63,6 +63,50 @@ Render into a new directory with `--enable-gnss`, `--enable-call-audio`, and/or 
 
 Restarting **only** the console/audio/broker does not apply USB composition or reset a modem. Any action that can interrupt the cellular fallback requires an already verified wired management path.
 
+## Upgrade an existing recovery service
+
+Use this path when upgrading or restoring an installation that already has
+`ec20-modem-recovery.service`. Reserve `--include-recovery` for a fresh install.
+Keep the same systemd unit, helper path and state directory. The Web console
+displays the controller's VPN observations independently of this service.
+
+1. Save the root-owned host profile, failover configuration, recovery settings,
+   service, helper files and `/var/lib/ec20-modem-recovery/` in a private backup.
+   For a rebuild, restore the reviewed host profile, controller configuration,
+   NetworkManager profile and recovery ledger before activation.
+2. Use private working copies of the host profile and existing recovery settings.
+   Older site-specific helpers may have embedded the HTTPS probe URL. Set the
+   approved `verify_url` in the private settings copy before rendering an enabled
+   service. Keep the existing `enabled` flag and rate limits.
+3. Check each `profile` in `/etc/ec20-failover.json` against the **Config name**
+   in `sudo openvpn3 sessions-list`. A filename and an imported profile name can
+   differ. Preserve the stable IDs, pinned slots and peer addresses. Check that
+   the controller reports every required ID as healthy in `vpn_status`.
+
+```sh
+python3 deploy/render.py --profile .local/host.json \
+  --upgrade-recovery-from .local/recovery.json --output .local/recovery-upgrade
+```
+
+Review `plan.json`. This render stages only the existing recovery unit, its
+three Python files and the validated settings. It leaves the host profile,
+controller, console and persistent state out of the installation bundle.
+Compare settings with the backup before installing. After the backup and rollback
+preparations below, install the reviewed files with root ownership, private
+settings mode 0600, and all Python files together under `/usr/local/libexec/`.
+Check for active maintenance before restarting the single recovery service.
+
+```sh
+sudo /usr/local/libexec/ec20-modem-recovery.py --check
+sudo systemctl daemon-reload
+# For a previously running, enabled installation:
+sudo systemctl restart ec20-modem-recovery.service
+sudo cat /run/ec20-modem-recovery/status.json
+```
+
+Confirm `vpn_interfaces` matches the current peer routes and that the
+[recovery log](hardware.md#automatic-recovery) shows the startup sample.
+
 ## Updates and rollback
 
 1. Back up current release links, units/drop-ins/rules, private configuration and application data to a root-only location outside the checkout. Preserve the modem recovery ledger. Confirm no call, audio session or SMS submission is active.

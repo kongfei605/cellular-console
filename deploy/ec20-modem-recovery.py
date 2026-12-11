@@ -1,7 +1,9 @@
 #!/usr/bin/python3
 """Bounded recovery of a USB-present but MM-missing EC20. Never manages routes/VPNs."""
-from host_profile import load as load_host, read_root_json, FIRMWARE
+from host_profile import load as load_host, read_root_json
+from recovery_settings import DEFAULTS, validate_settings
 import argparse
+from collections import deque
 import datetime
 import fcntl
 import hashlib
@@ -15,7 +17,6 @@ import signal
 import subprocess
 import termios
 import time
-from urllib.parse import urlsplit
 
 CONFIG = Path('/etc/ec20-modem-recovery.json')
 STATE = Path('/var/lib/ec20-modem-recovery')
@@ -23,13 +24,6 @@ RUNTIME = Path('/run/ec20-modem-recovery')
 HELPER = '/usr/local/libexec/ec20-modem-recovery.py'
 RESTORE_UNIT = 'ec20-modem-recovery-mm-restore'
 MM = 'ModemManager.service'
-DEFAULTS = dict(enabled=False, usb_path='', vendor='2c7c', product='0125',
-                device_id='', verify_url='',
-                firmware='EC20CEFAGR08A03M4G', fault_seconds=90,
-                scan_wait=30, rediscover_wait=75, reset_wait=120,
-                verify_seconds=20, interval_seconds=5, cycle_spacing=900,
-                cycle_per_hour=3, cycle_per_day=6, reset_spacing=21600,
-                reset_per_day=2, failure_breaker_seconds=3600)
 
 
 def command(args, timeout=10):
@@ -51,24 +45,7 @@ def atomic_json(path, value, mode=0o600):
 def load_config():
     settings = read_root_json(CONFIG)
     host = load_host()
-    if not isinstance(settings, dict) or set(settings) - (set(DEFAULTS) - {'device_id','usb_path','vendor','product','firmware'}):
-        raise ValueError('unknown recovery configuration')
-    cfg = {**DEFAULTS, **settings}
-    if type(cfg['enabled']) is not bool: raise ValueError('enabled must be boolean')
-    cfg.update(device_id=host['device_id'],usb_path=host['usb_path'],firmware=FIRMWARE)
-    target=urlsplit(cfg['verify_url'])
-    if cfg['enabled'] or cfg['verify_url']:
-        if target.scheme!='https' or not target.hostname or target.username or target.password or target.fragment:
-            raise ValueError('explicit credential-free HTTPS verification URL required')
-    # Production budgets cannot be shortened by a config typo or a test setting.
-    for key in ['fault_seconds', 'scan_wait', 'rediscover_wait', 'reset_wait', 'verify_seconds', 'cycle_spacing', 'reset_spacing', 'failure_breaker_seconds']:
-        if type(cfg[key]) is not int or not DEFAULTS[key] <= cfg[key] <= 86400:
-            raise ValueError('unsafe time budget: ' + key)
-    for key in ['cycle_per_hour', 'cycle_per_day', 'reset_per_day']:
-        if type(cfg[key]) is not int or not 1 <= cfg[key] <= DEFAULTS[key]:
-            raise ValueError('unsafe action limit: ' + key)
-    if not 5 <= cfg['interval_seconds'] <= 30: raise ValueError('unsafe polling interval')
-    return cfg
+    return validate_settings(settings, host)
 
 
 class Ledger:
@@ -125,13 +102,115 @@ def recovered(s):
             and s.get('cell_healthy') and s.get('ip_matches'))
 
 
+def vpn_identity(vpn):
+    return vpn.get('id', vpn.get('profile', vpn['interface']))
+
+
+def vpn_interfaces(net, status, now):
+    """Bind each configured peer to a fresh observation from the identity-aware controller."""
+    vpns = net['vpns']
+    slots = {vpn['interface'] for vpn in vpns}
+    legacy = status.get('vpns')
+    if (not isinstance(legacy, dict) or set(legacy) != slots
+            or any(type(value) is not bool for value in legacy.values())):
+        return {}
+    identities = {vpn_identity(vpn) for vpn in vpns}
+    if len(identities) != len(vpns):
+        return {}
+    if 'vpn_recovery_policy' not in status:
+        # Older producers only publish the exact, pinned interface set.
+        if all(value is True for value in legacy.values()):
+            return {vpn_identity(vpn): vpn['interface'] for vpn in vpns}
+        return {}
+
+    if status['vpn_recovery_policy'] not in ('identity-bounded-v1', 'identity-bounded-v2'):
+        return {}
+    details = status.get('vpn_status')
+    if not isinstance(details, dict) or set(details) != identities:
+        return {}
+    result = {}
+    for identity, item in details.items():
+        if not isinstance(item, dict) or item.get('id') != identity or item.get('state') != 'healthy':
+            return {}
+        iface = item.get('interface')
+        if not isinstance(iface, str) or iface in result.values():
+            return {}
+        if iface in ('lo', net['wired_interface'], net['cell_interface']):
+            return {}
+        if iface not in slots and not re.fullmatch(r'tun[0-9]{1,12}', iface):
+            return {}
+        try:
+            observed = datetime.datetime.fromisoformat(item['observed_at'])
+        except (KeyError, ValueError, TypeError):
+            return {}
+        if observed.tzinfo is None or not 0 <= now - observed.timestamp() < 45:
+            return {}
+        result[identity] = iface
+    return result
+
+
+class LinkLog:
+    """Keep recent radio samples in RAM. Persist transitions even if recovery is blocked."""
+    def __init__(self, path):
+        self.path = path
+        self.samples = deque(maxlen=12)
+        self.last = None
+        self.down_since = None
+
+    def observe(self, s, now):
+        sample = dict(time=datetime.datetime.fromtimestamp(now).astimezone().isoformat(timespec='seconds'),
+                      usb=bool(s['usb']), modem=s['target'] if s['mm_known'] else None,
+                      ppp=s['ppp'], ip=s.get('ppp_ip'), healthy=s['cell_healthy'],
+                      radio=s.get('radio'), vpn=s['vpn'], nm=s.get('nm_state'))
+        previous = self.last
+        self.last = sample
+        event = None
+        if previous is None:
+            event = 'monitor-start'
+        elif previous['ppp'] and not sample['ppp']:
+            event = 'ppp-down'
+        elif sample['ppp'] and not previous['ppp']:
+            event = 'ppp-up'
+        elif sample['ppp'] and sample['ip'] and previous['ip'] and sample['ip'] != previous['ip']:
+            event = 'ppp-address-changed'
+        elif previous['modem'] != sample['modem'] or previous['usb'] != sample['usb']:
+            event = 'modem-change'
+        elif previous['healthy'] != sample['healthy']:
+            event = 'probe-change'
+        ready = s['ppp'] and s['ip_matches'] and s['cell_healthy'] and s['connected']
+        if not s['ppp'] and self.down_since is None:
+            self.down_since = now
+        if self.down_since is not None and ready:
+            event = 'data-restored'
+        if event:
+            entry = dict(event=event, current=sample)
+            if event in ('ppp-down', 'ppp-address-changed'):
+                entry['before'] = list(self.samples)
+            if self.down_since is not None:
+                entry['outage_seconds'] = round(max(0, now - self.down_since), 1)
+            if event == 'data-restored':
+                self.down_since = None
+            logging.info('cellular event=%s sample=%s', event, json.dumps(sample, ensure_ascii=False))
+            try:
+                history = json.loads(self.path.read_text()) if self.path.exists() else []
+                if not isinstance(history, list):
+                    raise ValueError('invalid event history')
+                atomic_json(self.path, history[-99:] + [entry])
+            except (OSError, ValueError, TypeError):
+                logging.exception('Unable to persist cellular transition')
+        self.samples.append(sample)
+
+
 class LinuxOps:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.net = json.loads(Path('/etc/ec20-failover.json').read_text())
+        self.net = read_root_json('/etc/ec20-failover.json')
         host=load_host()
-        assert self.net['wired_interface']==host['wired_interface'] and self.net['cell_interface']==host['cell_interface']
-        assert len(self.net['vpns'])==len(host['vpn_interfaces']) and {v['interface'] for v in self.net['vpns']}==set(host['vpn_interfaces'])
+        if self.net['wired_interface'] != host['wired_interface'] or self.net['cell_interface'] != host['cell_interface']:
+            raise ValueError('uplinks do not match host profile')
+        slots = [v['interface'] for v in self.net['vpns']]
+        if len(slots) != len(set(slots)) or set(slots) != set(host['vpn_interfaces']):
+            raise ValueError('VPN set does not match host profile')
         self.usb = Path('/sys/bus/usb/devices') / cfg['usb_path']
 
     def usb_identity(self):
@@ -144,25 +223,30 @@ class LinuxOps:
 
     def snapshot(self):
         s = dict(usb=self.usb_identity(), mm_known=False, target=False, other_modems=False,
-                 connected=False, ppp=Path('/sys/class/net/'+self.net.get('cell_interface','ppp0')).exists(), ip_matches=False)
+                 connected=False, ppp=Path('/sys/class/net', self.net['cell_interface']).exists(), ip_matches=False)
         f = json.loads(Path('/run/ec20-failover/status.json').read_text())
         age = time.time() - datetime.datetime.fromisoformat(f['updated']).timestamp()
         s['fresh'] = 0 <= age < 15
-        addresses = json.loads(command(['ip', '-4', '-j', 'addr', 'show', 'dev', self.net.get('wired_interface','eth0')]))
+        addresses = json.loads(command(['ip', '-4', '-j', 'addr', 'show', 'dev', self.net['wired_interface']]))
         ips = [a['local'] for d in addresses for a in d.get('addr_info', []) if a.get('scope') == 'global']
-        carrier = Path('/sys/class/net/'+self.net.get('wired_interface','eth0')+'/carrier').read_text().strip() == '1'
+        carrier = Path('/sys/class/net', self.net['wired_interface'], 'carrier').read_text().strip() == '1'
         s['wired'] = (f.get('active') == 'wired' and f.get('wired_healthy') is True and
                       f.get('wired_link') is True and carrier and f.get('wired_ip') in ips)
-        s['vpn'] = len(f.get('vpns', {})) == len(self.net['vpns']) and all(f['vpns'].get(v['interface']) is True for v in self.net['vpns'])
+        s['vpn_interfaces'] = vpn_interfaces(self.net, f, time.time())
+        s['vpn'] = bool(s['vpn_interfaces'])
+        s['nm_state'] = f.get('cellular_connection_state')
         s['cell_healthy'] = f.get('cellular_healthy') is True and bool(f.get('cellular_ip'))
         s['signature'] = (tuple(sorted(ips)), command(['systemctl', 'show', '-p', 'MainPID', '--value', 'NetworkManager']),
-                          command(['systemctl', 'show', '-p', 'MainPID', '--value', 'ec20-failover']))
+                          command(['systemctl', 'show', '-p', 'MainPID', '--value', 'ec20-failover']),
+                          tuple(sorted(s['vpn_interfaces'].items())))
         if s['ppp']:
             try:
-                ppp = json.loads(command(['ip', '-4', '-j', 'addr', 'show', 'dev', self.net.get('cell_interface','ppp0')]))
-                s['ip_matches'] = any(a.get('local') == f.get('cellular_ip') for d in ppp for a in d.get('addr_info', []))
+                ppp = json.loads(command(['ip', '-4', '-j', 'addr', 'show', 'dev', self.net['cell_interface']]))
+                ips = [a['local'] for d in ppp for a in d.get('addr_info', []) if a.get('local')]
+                s['ppp_ip'] = ips[0] if ips else None
+                s['ip_matches'] = f.get('cellular_ip') in ips
             except subprocess.CalledProcessError:
-                if Path('/sys/class/net/'+self.net.get('cell_interface','ppp0')).exists(): raise
+                if Path('/sys/class/net', self.net['cell_interface']).exists(): raise
                 s['ppp'] = False  # Normal link removal between exists() and ip(8).
         s['paused'] = (RUNTIME/'paused').exists() or Path('/run/ec20-uac-query/state.json').exists()
         voice_owner=Path('/run/ec20-voice-route/owner.json')
@@ -185,23 +269,34 @@ class LinuxOps:
                 paths = json.loads(command(['mmcli', '-L', '-J'], 7))['modem-list']
                 if len(paths) > 4: raise RuntimeError('unexpected modem count')
                 for path in paths:
-                    m = json.loads(command(['mmcli', '-m', path, '-J'], 7))['modem']['generic']
+                    modem = json.loads(command(['mmcli', '-m', path, '-J'], 7))['modem']
+                    m = modem['generic']
                     if m['device-identifier'] == self.cfg['device_id']:
                         s['target'] = True; s['connected'] = m['state'] == 'connected'
+                        gpp = modem.get('3gpp', {})
+                        s['radio'] = dict(state=m['state'], signal=m.get('signal-quality'),
+                                          access=m.get('access-technologies'),
+                                          registration=gpp.get('registration-state'),
+                                          packet_service=gpp.get('packet-service-state'),
+                                          failure=m.get('state-failed-reason'))
                     else: s['other_modems'] = True
                 s['mm_known'] = True
             except (subprocess.SubprocessError, KeyError, ValueError): pass
         return s
 
-    def confirm_wired(self):
+    def confirm_wired(self, interfaces):
         # Independently bound probes; never changes routes, DNS or a VPN session.
         ok = False
         for target in self.net['probe_targets']:
-            if subprocess.run(['ping', '-n', '-I', self.net.get('wired_interface','eth0'), '-c', '1', '-W', '2', target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4).returncode == 0:
+            if subprocess.run(['ping', '-n', '-I', self.net['wired_interface'], '-c', '1', '-W', '2', target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4).returncode == 0:
                 ok = True; break
         if not ok: return False
         for vpn in self.net['vpns']:
-            if subprocess.run(['ping', '-n', '-I', vpn['interface'], '-c', '1', '-W', '2', vpn['peer']], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4).returncode != 0:
+            iface = interfaces.get(vpn_identity(vpn))
+            routes = json.loads(command(['ip', '-4', '-j', 'route', 'get', vpn['peer']], 4))
+            if not iface or len(routes) != 1 or routes[0].get('dev') != iface:
+                return False
+            if subprocess.run(['ping', '-n', '-I', iface, '-c', '1', '-W', '2', vpn['peer']], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4).returncode != 0:
                 return False
         return True
 
@@ -211,9 +306,14 @@ class LinuxOps:
     def diagnostics(self, event):
         folder = STATE / ('incident-' + str(int(event)))
         folder.mkdir(mode=0o700, exist_ok=False)
-        for name, args in [('mm.log', ['journalctl', '-u', MM, '-n', '80', '--no-pager', '-o', 'short-iso']),
-                           ('kernel.log', ['journalctl', '-k', '-n', '80', '--no-pager', '-o', 'short-iso'])]:
-            (folder/name).write_text(command(args, 10))
+        usb = re.escape(self.cfg['usb_path'])
+        cell = re.escape(self.net['cell_interface'])
+        for name, filters in [('mm.log', ['-u', MM]), ('ppp.log', ['_COMM=pppd']),
+                              ('network.log', ['-u', 'NetworkManager', f'--grep=ppp|ttyUSB|{cell}']),
+                              ('kernel.log', ['-k', f'--grep=usb {usb}|ttyUSB|xhci|{cell}'])]:
+            args = ['journalctl', '-b', '--since=-10min', '-n', '100', '--no-pager', '-o', 'short-iso']
+            result = subprocess.run(args + filters, text=True, capture_output=True, timeout=10)
+            (folder/name).write_text(result.stdout or result.stderr)
 
     def reset(self, guard):
         # A separate systemd timer and ExecStopPost restore only a mask we own.
@@ -322,41 +422,50 @@ def restore_owned_mm():
 
 
 class Recovery:
-    def __init__(self, cfg, ops, ledger, clock=time, status=RUNTIME/'status.json'):
+    def __init__(self, cfg, ops, ledger, clock=time, status=RUNTIME/'status.json', link_log=None):
         self.cfg=cfg; self.ops=ops; self.ledger=ledger; self.clock=clock; self.status=status
         self.fault_since=None; self.signature=None; self.phase='idle'; self.last_result=None
         self.last_reason=None
+        self.link_log = link_log
+        self.interfaces = {}
+
+    def observe(self):
+        s = self.ops.snapshot()
+        self.interfaces = s['vpn_interfaces']
+        if self.link_log:
+            self.link_log.observe(s, self.clock.time())
+        return s
 
     def publish(self, phase, reason=''):
         changed=self.phase!=phase or self.last_reason!=reason
         self.phase=phase; self.last_reason=reason
         atomic_json(self.status, dict(updated=self.clock.time(), phase=phase, reason=reason,
-                    enabled=self.cfg['enabled'], last_result=self.last_result,
+                    enabled=self.cfg['enabled'], last_result=self.last_result, vpn_interfaces=self.interfaces,
                     cycles_last_24h=sum(self.clock.time()-v < 86400 for v in self.ledger.data['cycles']),
                     resets_last_24h=sum(self.clock.time()-v < 86400 for v in self.ledger.data['resets'])), 0o644)
         if changed: logging.info('phase=%s reason=%s',phase,reason)
 
     def guard(self, maintenance=False):
-        s=self.ops.snapshot()
+        s=self.observe()
         if not network_guard(s) or s['signature'] != self.signature[1]:
             raise RuntimeError('wired/VPN/maintenance guard changed; aborting escalation')
         if s.get('sms_busy') or s.get('ppp') or s.get('target') or s.get('cell_healthy') or s.get('ppp_running'):
             raise RuntimeError('modem/data became available or SMS busy; aborting escalation')
         if s['usb'] != self.signature[0]: raise RuntimeError('USB re-enumerated; allow normal reconnect')
         if not maintenance and not missing_fault(s): raise RuntimeError('MM state no longer matches fault')
-        if not self.ops.confirm_wired(): raise RuntimeError('independent wired/VPN probes failed')
+        if not self.ops.confirm_wired(s['vpn_interfaces']): raise RuntimeError('independent wired/VPN probes failed')
         return s
 
     def wait(self, seconds):
         end=self.clock.monotonic()+seconds; healthy_since=None
         while self.clock.monotonic() <= end or (healthy_since is not None and self.clock.monotonic() <= healthy_since+self.cfg['verify_seconds']):
-            s=self.ops.snapshot()
+            s=self.observe()
             if not network_guard(s) or s['signature'] != self.signature[1]:
                 raise RuntimeError('wired/VPN/maintenance changed during recovery')
             if recovered(s):
                 if healthy_since is None: healthy_since=self.clock.monotonic()
                 if self.clock.monotonic()-healthy_since >= self.cfg['verify_seconds']:
-                    if self.ops.confirm_wired() and self.ops.verify_data(): return True
+                    if self.ops.confirm_wired(s['vpn_interfaces']) and self.ops.verify_data(): return True
                     healthy_since=None
             else: healthy_since=None
             self.clock.sleep(self.cfg['interval_seconds'])
@@ -365,11 +474,19 @@ class Recovery:
     def tick(self):
         if not self.cfg['enabled']:
             self.fault_since=None; self.publish('disabled'); return
-        s=self.ops.snapshot()
+        s=self.observe()
         signature=(s.get('usb'),s.get('signature'))
         if not missing_fault(s):
             self.fault_since=None; self.signature=None
-            self.publish('healthy' if recovered(s) else 'paused', '无匹配故障或安全条件未满足'); return
+            if recovered(s):
+                self.publish('healthy')
+            elif not s['vpn']:
+                self.publish('paused', 'VPN 身份、网卡或健康状态未确认')
+            elif s['target'] and not s['ppp']:
+                self.publish('waiting', '模块已识别，等待 NetworkManager 和主备服务拨号')
+            else:
+                self.publish('paused', '等待链路稳定或维护结束')
+            return
         if self.signature != signature or self.fault_since is None:
             self.signature=signature; self.fault_since=self.clock.monotonic()
         if self.clock.monotonic()-self.fault_since < self.cfg['fault_seconds']:
@@ -380,8 +497,15 @@ class Recovery:
         self.ledger.reserve('cycle',self.clock.time(),self.cfg)
         success=False
         try:
-            self.ops.diagnostics(self.clock.time())
-            self.publish('rescanning'); self.guard(); self.ops.scan()
+            try:
+                self.ops.diagnostics(self.clock.time())
+            except (OSError, subprocess.SubprocessError):
+                logging.exception('Failed to collect incident logs')
+            self.publish('rescanning'); self.guard()
+            try:
+                self.ops.scan()
+            except subprocess.SubprocessError:
+                logging.warning('Modem scan failed, recheck before rediscovery')
             success=self.wait(self.cfg['scan_wait'])
             if not success:
                 self.publish('rediscovering'); self.guard(); self.ops.rediscover()
@@ -421,7 +545,7 @@ def main():
     with (RUNTIME/'daemon.lock').open('w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         # A corrupt ledger exits before any mutation and remains intact for diagnosis.
-        recovery=Recovery(cfg,ops,Ledger(STATE/'ledger.json'))
+        recovery=Recovery(cfg,ops,Ledger(STATE/'ledger.json'),link_log=LinkLog(STATE/'link-events.json'))
         def stop(*_): raise SystemExit
         signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop)
         try:

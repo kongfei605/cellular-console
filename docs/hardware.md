@@ -16,4 +16,14 @@ Defaults cannot be shortened by configuration: at least 90 seconds sustained fau
 
 Maintenance coordination uses owned runtime state. The voice initializer has a separate bounded inhibit holder; recovery skips that ownership window. Independent restoration and ExecStopPost release only a mask/inhibit owned by that helper. Never clear the ledger or remove another task's maintenance marker to force a retry.
 
-Defaults ship `enabled:false` and a blank `verify_url`. Before deliberately enabling, configure a credential-free HTTPS `verify_url` on an approved remote endpoint that returns 200; it will be probed through the selected cellular interface. Then run `ec20-modem-recovery.py --check`, verify network-controller autoconnect, backup/restore and independent SSH. Keep the required tools and `host_profile.py` installed together. Unknown firmware/configuration fails closed. Real hotplug, data failover and incoming audio acceptance require a staffed hardware test; CI simulations do not establish these properties on a new board.
+Defaults ship `enabled:false` and a blank `verify_url`. Before enabling recovery, configure a credential-free HTTPS `verify_url` on an approved endpoint that returns 200 over the cellular interface. Run `ec20-modem-recovery.py --check`, verify network-controller autoconnect, backup/restore and independent SSH. Install `host_profile.py` and `recovery_settings.py` beside the helper. Unknown firmware/configuration fails closed. Real hotplug, data failover and incoming audio acceptance require a staffed hardware test.
+
+For controllers declaring `identity-bounded-v1` or `identity-bounded-v2`, the helper matches the complete configured VPN set by stable ID, using the profile name when the ID is omitted. It requires healthy, unique interfaces and observations younger than 45 seconds. A tunnel may move to another TUN number. A mapping change restarts the observation window or aborts an active recovery. Before escalation the helper checks each peer's live route and pings through its resolved interface. Missing or invalid details block action. Older producers without a policy declaration require all pinned interface flags to be true.
+
+The helper samples radio state through ModemManager during normal polling. It records up to 100 transitions in root-only `/var/lib/ec20-modem-recovery/link-events.json`. PPP loss and address changes include the preceding 12 samples (about one minute at the default interval). The outage timer runs from observed PPP loss until the modem, PPP address and cellular probe agree. Active recovery also collects ModemManager, PPP, NetworkManager and USB kernel records under `incident-*/`. Keep these files private.
+
+```sh
+sudo cat /run/ec20-modem-recovery/status.json
+sudo journalctl -u ec20-modem-recovery --since today
+sudo tail -80 /var/lib/ec20-modem-recovery/link-events.json
+```

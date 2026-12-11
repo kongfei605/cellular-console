@@ -43,7 +43,8 @@ class RecoveryConfigurationTests(unittest.TestCase):
 def fault():
     return dict(fresh=True,wired=True,vpn=True,usb='usb:42',signature=('wired-ip','nm-pid','failover-pid'),
                 paused=False,other_modems=False,mm_known=True,mm_active=True,mm_masked=False,target=False,
-                ppp=False,ppp_running=False,connected=False,cell_healthy=False,sms_busy=False,ip_matches=False)
+                ppp=False,ppp_running=False,connected=False,cell_healthy=False,sms_busy=False,ip_matches=False,
+                vpn_interfaces={'office': 'tun1'})
 
 
 class Ops:
@@ -51,7 +52,7 @@ class Ops:
         self.clock=clock;self.s=fault();self.events=[];self.heals=heals;self.probes=True;self.https=True
         self.failure=None;self.on_scan=None
     def snapshot(self):return copy.deepcopy(self.s)
-    def confirm_wired(self):return self.probes
+    def confirm_wired(self, interfaces):return self.probes and interfaces == self.s['vpn_interfaces']
     def diagnostics(self,at):self.events.append('diagnostics')
     def heal(self):self.s.update(target=True,connected=True,ppp=True,ppp_running=True,cell_healthy=True,ip_matches=True)
     def scan(self):
@@ -67,6 +68,56 @@ class Ops:
         if self.heals=='reset':self.heal()
         return {'reset_command_sent':True,'acknowledged':True}
     def verify_data(self):self.events.append('https');return self.https
+
+
+class VPNMappingTests(unittest.TestCase):
+    def setUp(self):
+        self.now = Clock().time()
+        stamp = datetime.datetime.fromtimestamp(self.now, datetime.timezone.utc).isoformat()
+        self.net = dict(wired_interface='eth9', cell_interface='ppp7', probe_targets=['192.0.2.1'],
+                        vpns=[dict(id='office', interface='tun0', peer='198.51.100.1'),
+                              dict(profile='lab', interface='tun1', peer='198.51.100.2')])
+        self.status = dict(vpn_recovery_policy='identity-bounded-v2', vpns={'tun0':False, 'tun1':False},
+                           vpn_status={name:dict(id=name, interface=iface, state='healthy', observed_at=stamp)
+                                       for name,iface in [('office','tun1'), ('lab','tun0')]})
+
+    def test_reordered_and_renumbered_sessions(self):
+        self.assertEqual(m.vpn_interfaces(self.net, self.status, self.now), {'office':'tun1','lab':'tun0'})
+        self.status['vpn_status']['office']['interface'] = 'tun6'
+        self.assertEqual(m.vpn_interfaces(self.net, self.status, self.now)['office'], 'tun6')
+
+    def test_untrusted_or_stale_observations_never_downgrade_to_legacy(self):
+        self.status['vpns'] = {'tun0':True, 'tun1':True}
+        for field, value in [('id','other'), ('state','unknown'), ('observed_at','bad'),
+                             ('interface','tun0'), ('interface','ppp7'), ('interface','eth9'),
+                             ('interface','lo'), ('interface','tun8;cmd')]:
+            with self.subTest(field=field, value=value):
+                data = copy.deepcopy(self.status)
+                data['vpn_status']['office'][field] = value
+                self.assertFalse(m.vpn_interfaces(self.net, data, self.now))
+        for offset in (-1, 45):
+            self.assertFalse(m.vpn_interfaces(self.net, self.status, self.now+offset))
+        del self.status['vpn_status']['lab']
+        self.assertFalse(m.vpn_interfaces(self.net, self.status, self.now))
+        del self.status['vpn_status']
+        self.assertFalse(m.vpn_interfaces(self.net, self.status, self.now))
+
+    def test_legacy_requires_exact_set_and_all_healthy(self):
+        data = {'vpns': {'tun0':True, 'tun1':True}}
+        self.assertEqual(m.vpn_interfaces(self.net, data, self.now), {'office':'tun0','lab':'tun1'})
+        for slots in ({'tun0':True}, {'tun0':True,'tun1':False}, {'tun0':1,'tun1':True}):
+            self.assertFalse(m.vpn_interfaces(self.net, {'vpns':slots}, self.now))
+
+    def test_independent_probe_uses_live_peer_route(self):
+        ops = m.LinuxOps.__new__(m.LinuxOps)
+        ops.net = self.net
+        mapping = m.vpn_interfaces(self.net, self.status, self.now)
+        with patch.object(m, 'command', side_effect=['[{"dev":"tun1"}]', '[{"dev":"tun0"}]',
+                                                      '[{"dev":"tun0"}]']), \
+             patch.object(m.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as ping:
+            self.assertTrue(ops.confirm_wired(mapping))
+            self.assertEqual([c.args[0][3] for c in ping.call_args_list], ['eth9','tun1','tun0'])
+            self.assertFalse(ops.confirm_wired(mapping))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -88,6 +139,38 @@ class RecoveryTests(unittest.TestCase):
     def test_scan_success_does_not_restart_mm_or_modem(self):
         self.ops.heals='scan';self.trigger()
         self.assertEqual(self.ops.events,['diagnostics','scan','https'])
+
+    def test_diagnostics_and_scan_timeout_still_recheck_before_rediscovery(self):
+        with patch.object(self.ops, 'diagnostics', side_effect=OSError('full')), \
+             patch.object(self.ops, 'scan', side_effect=subprocess.TimeoutExpired('mmcli', 10)), \
+             self.assertLogs(level='WARNING'):
+            self.trigger()
+        self.assertEqual(self.ops.events, ['rediscover','https'])
+
+    def test_bounded_incident_history_even_when_vpn_blocks_recovery(self):
+        path = self.root/'link-events.json'
+        self.r.link_log = m.LinkLog(path)
+        self.ops.heal()
+        self.ops.s['radio'] = {'signal':{'value':'80'}}
+        for _ in range(15):
+            self.r.tick()
+            self.clock.sleep(5)
+        self.ops.s = dict(fault(), vpn=False, vpn_interfaces={})
+        self.r.tick()
+        self.assertEqual(self.r.phase,'paused')
+        self.clock.sleep(25)
+        self.ops.heal()
+        self.r.tick()
+        events = json.loads(path.read_text())
+        self.assertEqual([e['event'] for e in events], ['monitor-start','ppp-down','data-restored'])
+        self.assertEqual(events[-1]['outage_seconds'], 25)
+        self.assertEqual(len(events[1]['before']), 12)
+        self.assertEqual(events[1]['before'][-1]['radio']['signal']['value'], '80')
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.ops.events, [])
+        path.write_text(json.dumps([{}]*100))
+        self.r.link_log.observe(fault(), self.clock.time())
+        self.assertEqual(len(json.loads(path.read_text())), 100)
 
     def test_reset_only_after_rescan_and_mm_restart_failure(self):
         self.ops.heals='reset';self.trigger()
@@ -232,14 +315,15 @@ class RecoveryTests(unittest.TestCase):
 
     def test_ppp_removed_between_exists_and_address_query_is_safe(self):
         ops=m.LinuxOps.__new__(m.LinuxOps);ops.cfg=self.cfg
-        ops.net={'vpns':[{'interface':'tun0'},{'interface':'tun1'},{'interface':'tun2'}]}
+        ops.net={'wired_interface':'eth0','cell_interface':'ppp0',
+                 'vpns':[{'interface':'tun0'},{'interface':'tun1'},{'interface':'tun2'}]}
         ops.usb_identity=lambda:'usb:42'
         state={'updated':datetime.datetime.now(datetime.timezone.utc).isoformat(), 'active':'wired',
                'wired_healthy':True,'wired_link':True,'wired_ip':'192.0.2.20',
                'cellular_healthy':False,'vpns':{'tun0':True,'tun1':True,'tun2':True}}
         calls=[]
         class FakePath:
-            def __init__(self,value):self.value=str(value)
+            def __init__(self,*parts):self.value=os.path.join(*parts)
             def exists(self):
                 if self.value=='/sys/class/net/ppp0':calls.append(1);return len(calls)==1
                 return False
