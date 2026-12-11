@@ -48,8 +48,10 @@ No credentials, certificates, recordings, private runtime data or real destinati
 
 An optional `vpn_status` map uses stable VPN IDs and reports `state`, `reason`,
 actual `interface`, `latency_ms`, `observed_at`, `consecutive_failures` and
-`recovery`. This is display-only and does not override the existing `vpns`
-hardware guard map. `wired_probe` and `cellular_probe` optionally explain
+`recovery`. The modem recovery helper uses identity-aware observations as
+described in [hardware recovery](hardware.md#automatic-recovery). Call and
+audio guards continue to use the pinned `vpns` map. `wired_probe` and
+`cellular_probe` optionally explain
 healthy/unhealthy/unknown uplink detection. Old producer booleans remain
 compatible; false alone cannot distinguish a failed detector from a failed VPN.
 See [VPN monitoring](vpn-monitoring.md) for the recovery contract, configuration

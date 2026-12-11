@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,6 +26,33 @@ class DeploymentRenderTests(unittest.TestCase):
             self.assertFalse(json.loads((out/'etc/ec20-modem-recovery.json').read_text())['enabled'])
             self.assertIn('-ec20-voice',(out/'etc/systemd/system/ec20-console.service').read_text())
             self.assertTrue((out/'usr/local/libexec/host_profile.py').exists())
+            self.assertTrue((out/'usr/local/libexec/recovery_settings.py').exists())
+
+    def test_upgrade_stages_one_runnable_helper_and_preserves_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)/'upgrade'
+            previous = Path(directory)/'settings.json'
+            settings = dict(enabled=True, verify_url='https://example.com/', cycle_per_day=2)
+            previous.write_text(json.dumps(settings))
+            plan = render(profile(), '127.0.0.1', out, upgrade_recovery_from=previous)
+            self.assertTrue(plan['recovery_enabled'])
+            self.assertEqual(json.loads((out/'etc/ec20-modem-recovery.json').read_text()), settings)
+            self.assertEqual(list((out/'etc/systemd/system').iterdir()),
+                             [out/'etc/systemd/system/ec20-modem-recovery.service'])
+            self.assertFalse((out/'etc/ec20-failover.json').exists())
+            self.assertFalse((out/'etc/ec20-toolbox/host.json').exists())
+            helper = out/'usr/local/libexec/ec20-modem-recovery.py'
+            subprocess.run([sys.executable, '-B', str(helper), '--help'], check=True, capture_output=True)
+
+    def test_upgrade_rejects_incomplete_settings_before_render(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)/'upgrade'
+            previous = Path(directory)/'settings.json'
+            for settings in ({}, {'enabled':True}, {'enabled':False, 'fault_seconds':1}):
+                previous.write_text(json.dumps(settings))
+                with self.assertRaises(ValueError):
+                    render(profile(), '127.0.0.1', out, upgrade_recovery_from=previous)
+                self.assertFalse(out.exists())
 
     def test_bad_identity_or_systemd_injection_creates_no_output(self):
         with tempfile.TemporaryDirectory() as directory:
